@@ -1,0 +1,14 @@
+# Environment variables and secrets
+.env
+.env.*
+
+# Go executable
+*.exe
+*.test
+
+# Logs
+*.log
+
+# IDE files
+.vscode/
+.idea/
