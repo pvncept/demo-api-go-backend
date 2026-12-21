@@ -1,3 +1,4 @@
+
 package main
 
 import (
@@ -24,17 +25,27 @@ type Employee struct {
 // Global PostgreSQL connection pool
 var dbpool *pgxpool.Pool
 
-func setCORSHeaders(w http.ResponseWriter) {
-	w.Header().Set("Access-Control-Allow-Origin", "http://localhost:3000")
+// CORS configuration
+func setCORSHeaders(w http.ResponseWriter, r *http.Request) {
+
+	origin := r.Header.Get("Origin")
+
+	if origin == "http://localhost:3000" ||
+		origin == "https://de-nextjs-frontend.vercel.app" {
+
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+	}
+
+	w.Header().Set("Vary", "Origin")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 	w.Header().Set("Content-Type", "application/json")
 }
 
-// GET employees from PostgreSQL
+// GET and POST employees
 func employeeHandler(w http.ResponseWriter, r *http.Request) {
 
-	setCORSHeaders(w)
+	setCORSHeaders(w, r)
 
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
@@ -49,10 +60,10 @@ func employeeHandler(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 
 		rows, err := dbpool.Query(ctx, `
-		SELECT id, emp_name, designation, salary
-		FROM employees
-		ORDER BY id
-	`)
+			SELECT id, emp_name, designation, salary
+			FROM employees
+			ORDER BY id
+		`)
 
 		if err != nil {
 			log.Println("Error fetching employees:", err)
@@ -78,10 +89,10 @@ func employeeHandler(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, `{"error":"Unable to read employee data"}`, http.StatusInternalServerError)
 				return
 			}
+
 			color.Blue("employee :%v", employee)
 			employees = append(employees, employee)
 			color.Yellow("employees :%v", employees)
-
 		}
 
 		if err := rows.Err(); err != nil {
@@ -118,10 +129,10 @@ func employeeHandler(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 
 		err = dbpool.QueryRow(ctx, `
-		INSERT INTO employees (emp_name, designation, salary)
-		VALUES ($1, $2, $3)
-		RETURNING id, emp_name, designation, salary
-	`,
+			INSERT INTO employees (emp_name, designation, salary)
+			VALUES ($1, $2, $3)
+			RETURNING id, emp_name, designation, salary
+		`,
 			newEmployee.EmpName,
 			newEmployee.Designation,
 			newEmployee.Salary,
@@ -145,14 +156,12 @@ func employeeHandler(w http.ResponseWriter, r *http.Request) {
 
 		http.Error(w, `{"error":"Method not allowed"}`, http.StatusMethodNotAllowed)
 	}
-
 }
 
-// PUT and DELETE handler (will be connected to PostgreSQL in later steps)
-
+// PUT and DELETE employees
 func updateEmployeeHandler(w http.ResponseWriter, r *http.Request) {
 
-	setCORSHeaders(w)
+	setCORSHeaders(w, r)
 
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
