@@ -1,4 +1,3 @@
-
 package main
 
 import (
@@ -27,13 +26,19 @@ var dbpool *pgxpool.Pool
 
 // CORS configuration
 func setCORSHeaders(w http.ResponseWriter, r *http.Request) {
-
 	origin := r.Header.Get("Origin")
 
-	if origin == "http://localhost:3000" ||
-		origin == "https://de-nextjs-frontend.vercel.app" {
+	allowedOrigins := []string{
+		"http://localhost:3000",
+		"https://de-nextjs-frontend.vercel.app",
+		"https://ceptm-indiapost.vercel.app",
+	}
 
-		w.Header().Set("Access-Control-Allow-Origin", origin)
+	for _, allowedOrigin := range allowedOrigins {
+		if origin == allowedOrigin {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			break
+		}
 	}
 
 	w.Header().Set("Vary", "Origin")
