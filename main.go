@@ -600,8 +600,6 @@ func updateEmployeeHandler(w http.ResponseWriter, r *http.Request) {
 func main() {
 
 	dbURL := os.Getenv("EMS_DB_URL")
-	log.Println("Database URL configured:", dbURL != "")
-	log.Println("dbURL:", dbURL)
 
 	if dbURL == "" {
 		log.Fatal("EMS_DB_URL environment variable is not set")
@@ -645,6 +643,8 @@ func main() {
 
 	http.HandleFunc("/api/employees", employeeHandler)
 	http.HandleFunc("/api/employees/", updateEmployeeHandler)
+
+	http.HandleFunc("/api/eligibility", eligibilityHandler)
 
 	port := os.Getenv("PORT")
 	if port == "" {
