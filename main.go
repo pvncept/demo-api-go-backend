@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -11,13 +12,14 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Employee struct {
 	EmployeeID      string    `json:"employee_id"`
 	CurrentPost     string    `json:"current_post"`
-	Education       int16     `json:"education"`
+	Education       *int16    `json:"education"`
 	Community       string    `json:"community"`
 	DateOfBirth     *string   `json:"date_of_birth"`
 	GDSJoinDate     *string   `json:"gds_join_date"`
@@ -103,10 +105,13 @@ func validateEmployee(e Employee) error {
 		return fmt.Errorf("invalid current_post")
 	}
 
-	if e.Education != 0 &&
-		e.Education != 10 &&
-		e.Education != 12 &&
-		e.Education != 15 {
+	if e.Education == nil {
+		return fmt.Errorf("education is required")
+	}
+
+	switch *e.Education {
+	case 0, 10, 12, 15:
+	default:
 		return fmt.Errorf("education must be 0, 10, 12, or 15")
 	}
 
@@ -162,10 +167,8 @@ func validateEmployee(e Employee) error {
 		return fmt.Errorf("ip_join_date is required for IP/ASP")
 	}
 
-	if e.CurrentPost == "GDS" || e.CurrentPost == "PA/SA" || e.CurrentPost == "LSG+" {
-		if e.DateOfBirth == nil || strings.TrimSpace(*e.DateOfBirth) == "" {
-			return fmt.Errorf("date_of_birth is required for this post")
-		}
+	if e.DateOfBirth == nil {
+		return fmt.Errorf("date_of_birth is required")
 	}
 
 	// Validate all supplied dates
@@ -183,6 +186,66 @@ func validateEmployee(e Employee) error {
 		if _, err := parseDate(field, value); err != nil {
 			return err
 		}
+	}
+
+	return validateHierarchy(e)
+}
+
+// Treat empty strings as missing values
+func clearBlanks(e *Employee) {
+	for _, p := range []**string{
+		&e.DateOfBirth, &e.GDSJoinDate, &e.MTSJoinDate, &e.PostmanJoinDate,
+		&e.PAJoinDate, &e.LSGJoinDate, &e.IPJoinDate, &e.PAType,
+	} {
+		if *p != nil && strings.TrimSpace(**p) == "" {
+			*p = nil
+		}
+	}
+}
+
+// Reject dates of higher posts and check the order of joining dates
+func validateHierarchy(e Employee) error {
+	level := map[string]int{
+		"GDS": 1, "MTS": 2, "POSTMAN": 3, "PA/SA": 4, "LSG+": 5, "IP/ASP": 6,
+	}[e.CurrentPost]
+
+	posts := []struct {
+		name  string
+		level int
+		value *string
+	}{
+		{"gds_join_date", 1, e.GDSJoinDate},
+		{"mts_join_date", 2, e.MTSJoinDate},
+		{"postman_join_date", 3, e.PostmanJoinDate},
+		{"pa_join_date", 4, e.PAJoinDate},
+		{"lsg_join_date", 5, e.LSGJoinDate},
+		{"ip_join_date", 6, e.IPJoinDate},
+	}
+
+	// YYYY-MM-DD strings compare correctly as text
+	previousName, previous := "date_of_birth", ""
+	if e.DateOfBirth != nil {
+		previous = *e.DateOfBirth
+	}
+
+	for _, p := range posts {
+		if p.value == nil {
+			continue
+		}
+		if p.level > level {
+			return fmt.Errorf("%s is not allowed for %s", p.name, e.CurrentPost)
+		}
+		if *p.value > time.Now().Format("2006-01-02") {
+			return fmt.Errorf("%s cannot be in the future", p.name)
+		}
+		if *p.value < previous {
+			return fmt.Errorf("%s cannot be before %s", p.name, previousName)
+		}
+		previousName, previous = p.name, *p.value
+	}
+
+	if e.CurrentPost == "LSG+" && e.PAJoinDate == nil {
+		return fmt.Errorf("pa_join_date is required for LSG+")
 	}
 
 	return nil
@@ -329,6 +392,10 @@ func employeeHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		e.EmployeeID = strings.TrimSpace(e.EmployeeID)
+
+		clearBlanks(&e)
+
 		if err := validateEmployee(e); err != nil {
 			writeJSON(w, http.StatusBadRequest,
 				map[string]string{"error": err.Error()})
@@ -374,9 +441,16 @@ func employeeHandler(w http.ResponseWriter, r *http.Request) {
 
 		createdEmployee, err := scanEmployee(row)
 		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				writeJSON(w, http.StatusConflict,
+					map[string]string{"error": "Employee ID already exists"})
+				return
+			}
+
 			log.Println("Error inserting employee:", err)
 			writeJSON(w, http.StatusInternalServerError,
-				map[string]string{"error": "Unable to add employee. Check employee ID and database constraints."})
+				map[string]string{"error": "Unable to add employee"})
 			return
 		}
 
@@ -424,6 +498,8 @@ func updateEmployeeHandler(w http.ResponseWriter, r *http.Request) {
 
 		// URL employee ID is the identifier used for the update
 		e.EmployeeID = employeeID
+
+		clearBlanks(&e)
 
 		if err := validateEmployee(e); err != nil {
 			writeJSON(w, http.StatusBadRequest,
@@ -477,7 +553,7 @@ func updateEmployeeHandler(w http.ResponseWriter, r *http.Request) {
 
 		updatedEmployee, err := scanEmployee(row)
 		if err != nil {
-			if err == pgx.ErrNoRows {
+			if errors.Is(err, pgx.ErrNoRows) {
 				writeJSON(w, http.StatusNotFound,
 					map[string]string{"error": "Employee not found"})
 				return
@@ -524,6 +600,8 @@ func updateEmployeeHandler(w http.ResponseWriter, r *http.Request) {
 func main() {
 
 	dbURL := os.Getenv("EMS_DB_URL")
+	log.Println("Database URL configured:", dbURL != "")
+	log.Println("dbURL:", dbURL)
 
 	if dbURL == "" {
 		log.Fatal("EMS_DB_URL environment variable is not set")
