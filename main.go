@@ -3,28 +3,40 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/fatih/color"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Employee struct {
-	ID          int64   `json:"id"`
-	EmpName     string  `json:"empName"`
-	Designation string  `json:"designation"`
-	Salary      float64 `json:"salary"`
+	EmployeeID      string    `json:"employee_id"`
+	CurrentPost     string    `json:"current_post"`
+	Education       int16     `json:"education"`
+	Community       string    `json:"community"`
+	DateOfBirth     *string   `json:"date_of_birth"`
+	GDSJoinDate     *string   `json:"gds_join_date"`
+	MTSJoinDate     *string   `json:"mts_join_date"`
+	PostmanJoinDate *string   `json:"postman_join_date"`
+	PAJoinDate      *string   `json:"pa_join_date"`
+	LSGJoinDate     *string   `json:"lsg_join_date"`
+	IPJoinDate      *string   `json:"ip_join_date"`
+	PAType          *string   `json:"pa_type"`
+	IsConfirmed     bool      `json:"is_confirmed"`
+	HasGoodRecord   bool      `json:"has_good_record"`
+	InRMSWing       bool      `json:"in_rms_wing"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
-// Global PostgreSQL connection pool
 var dbpool *pgxpool.Pool
 
-// CORS configuration
+// Allowed CORS origins
 func setCORSHeaders(w http.ResponseWriter, r *http.Request) {
 	origin := r.Header.Get("Origin")
 
@@ -47,6 +59,212 @@ func setCORSHeaders(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 }
 
+// Common JSON response
+func writeJSON(w http.ResponseWriter, status int, data interface{}) {
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(data)
+}
+
+// Convert YYYY-MM-DD string into a PostgreSQL date value
+func parseDate(field string, value *string) (interface{}, error) {
+	if value == nil || strings.TrimSpace(*value) == "" {
+		return nil, nil
+	}
+
+	parsedDate, err := time.Parse("2006-01-02", *value)
+	if err != nil {
+		return nil, fmt.Errorf("%s must be in YYYY-MM-DD format", field)
+	}
+
+	return parsedDate, nil
+}
+
+// Validate employee details
+func validateEmployee(e Employee) error {
+
+	if strings.TrimSpace(e.EmployeeID) == "" {
+		return fmt.Errorf("employee_id is required")
+	}
+
+	if len(e.EmployeeID) > 20 {
+		return fmt.Errorf("employee_id cannot exceed 20 characters")
+	}
+
+	allowedPosts := map[string]bool{
+		"GDS":     true,
+		"MTS":     true,
+		"POSTMAN": true,
+		"PA/SA":   true,
+		"LSG+":    true,
+		"IP/ASP":  true,
+	}
+
+	if !allowedPosts[e.CurrentPost] {
+		return fmt.Errorf("invalid current_post")
+	}
+
+	if e.Education != 0 &&
+		e.Education != 10 &&
+		e.Education != 12 &&
+		e.Education != 15 {
+		return fmt.Errorf("education must be 0, 10, 12, or 15")
+	}
+
+	allowedCommunities := map[string]bool{
+		"UR":  true,
+		"OBC": true,
+		"SC":  true,
+		"ST":  true,
+	}
+
+	if !allowedCommunities[e.Community] {
+		return fmt.Errorf("invalid community")
+	}
+
+	if e.CurrentPost == "PA/SA" {
+		if e.PAType == nil {
+			return fmt.Errorf("pa_type is required for PA/SA")
+		}
+
+		allowedPATypes := map[string]bool{
+			"PO":   true,
+			"SA":   true,
+			"CORO": true,
+			"SBCO": true,
+		}
+
+		if !allowedPATypes[*e.PAType] {
+			return fmt.Errorf("invalid pa_type")
+		}
+	}
+
+	if e.CurrentPost == "GDS" && e.GDSJoinDate == nil {
+		return fmt.Errorf("gds_join_date is required for GDS")
+	}
+
+	if e.CurrentPost == "MTS" && e.MTSJoinDate == nil {
+		return fmt.Errorf("mts_join_date is required for MTS")
+	}
+
+	if e.CurrentPost == "POSTMAN" && e.PostmanJoinDate == nil {
+		return fmt.Errorf("postman_join_date is required for POSTMAN")
+	}
+
+	if e.CurrentPost == "PA/SA" && e.PAJoinDate == nil {
+		return fmt.Errorf("pa_join_date is required for PA/SA")
+	}
+
+	if e.CurrentPost == "LSG+" && e.LSGJoinDate == nil {
+		return fmt.Errorf("lsg_join_date is required for LSG+")
+	}
+
+	if e.CurrentPost == "IP/ASP" && e.IPJoinDate == nil {
+		return fmt.Errorf("ip_join_date is required for IP/ASP")
+	}
+
+	if e.CurrentPost == "GDS" || e.CurrentPost == "PA/SA" || e.CurrentPost == "LSG+" {
+		if e.DateOfBirth == nil || strings.TrimSpace(*e.DateOfBirth) == "" {
+			return fmt.Errorf("date_of_birth is required for this post")
+		}
+	}
+
+	// Validate all supplied dates
+	dates := map[string]*string{
+		"date_of_birth":     e.DateOfBirth,
+		"gds_join_date":     e.GDSJoinDate,
+		"mts_join_date":     e.MTSJoinDate,
+		"postman_join_date": e.PostmanJoinDate,
+		"pa_join_date":      e.PAJoinDate,
+		"lsg_join_date":     e.LSGJoinDate,
+		"ip_join_date":      e.IPJoinDate,
+	}
+
+	for field, value := range dates {
+		if _, err := parseDate(field, value); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// Convert employee dates into database parameters
+func employeeDateValues(e Employee) ([]interface{}, error) {
+
+	values := make([]interface{}, 7)
+
+	dates := []struct {
+		name  string
+		value *string
+	}{
+		{"date_of_birth", e.DateOfBirth},
+		{"gds_join_date", e.GDSJoinDate},
+		{"mts_join_date", e.MTSJoinDate},
+		{"postman_join_date", e.PostmanJoinDate},
+		{"pa_join_date", e.PAJoinDate},
+		{"lsg_join_date", e.LSGJoinDate},
+		{"ip_join_date", e.IPJoinDate},
+	}
+
+	for i, date := range dates {
+		value, err := parseDate(date.name, date.value)
+		if err != nil {
+			return nil, err
+		}
+		values[i] = value
+	}
+
+	return values, nil
+}
+
+// Employee columns returned by PostgreSQL
+const employeeColumns = `
+	employee_id,
+	current_post,
+	education,
+	community,
+	date_of_birth::text,
+	gds_join_date::text,
+	mts_join_date::text,
+	postman_join_date::text,
+	pa_join_date::text,
+	lsg_join_date::text,
+	ip_join_date::text,
+	pa_type,
+	is_confirmed,
+	has_good_record,
+	in_rms_wing,
+	created_at,
+	updated_at
+`
+
+// Read employee data from a database row
+func scanEmployee(row pgx.Row) (Employee, error) {
+	var e Employee
+
+	err := row.Scan(
+		&e.EmployeeID,
+		&e.CurrentPost,
+		&e.Education,
+		&e.Community,
+		&e.DateOfBirth,
+		&e.GDSJoinDate,
+		&e.MTSJoinDate,
+		&e.PostmanJoinDate,
+		&e.PAJoinDate,
+		&e.LSGJoinDate,
+		&e.IPJoinDate,
+		&e.PAType,
+		&e.IsConfirmed,
+		&e.HasGoodRecord,
+		&e.InRMSWing,
+		&e.CreatedAt,
+		&e.UpdatedAt,
+	)
+
+	return e, err
+}
+
 // GET and POST employees
 func employeeHandler(w http.ResponseWriter, r *http.Request) {
 
@@ -57,109 +275,117 @@ func employeeHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
 	switch r.Method {
 
 	case http.MethodGet:
 
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		defer cancel()
-
 		rows, err := dbpool.Query(ctx, `
-			SELECT id, emp_name, designation, salary
+			SELECT `+employeeColumns+`
 			FROM employees
-			ORDER BY id
+			ORDER BY employee_id
 		`)
 
 		if err != nil {
 			log.Println("Error fetching employees:", err)
-			http.Error(w, `{"error":"Unable to fetch employees"}`, http.StatusInternalServerError)
+			writeJSON(w, http.StatusInternalServerError,
+				map[string]string{"error": "Unable to fetch employees"})
 			return
 		}
 		defer rows.Close()
 
-		var employees []Employee
+		employees := []Employee{}
 
 		for rows.Next() {
-			var employee Employee
-
-			err := rows.Scan(
-				&employee.ID,
-				&employee.EmpName,
-				&employee.Designation,
-				&employee.Salary,
-			)
-
+			employee, err := scanEmployee(rows)
 			if err != nil {
 				log.Println("Error scanning employee:", err)
-				http.Error(w, `{"error":"Unable to read employee data"}`, http.StatusInternalServerError)
+				writeJSON(w, http.StatusInternalServerError,
+					map[string]string{"error": "Unable to read employee data"})
 				return
 			}
 
-			color.Blue("employee :%v", employee)
 			employees = append(employees, employee)
-			color.Yellow("employees :%v", employees)
 		}
 
 		if err := rows.Err(); err != nil {
 			log.Println("Error reading rows:", err)
-			http.Error(w, `{"error":"Unable to read employee records"}`, http.StatusInternalServerError)
+			writeJSON(w, http.StatusInternalServerError,
+				map[string]string{"error": "Unable to read employee records"})
 			return
 		}
 
-		if employees == nil {
-			employees = []Employee{}
-		}
-
-		json.NewEncoder(w).Encode(employees)
+		writeJSON(w, http.StatusOK, employees)
 
 	case http.MethodPost:
 
-		var newEmployee Employee
+		var e Employee
 
-		err := json.NewDecoder(r.Body).Decode(&newEmployee)
+		if err := json.NewDecoder(r.Body).Decode(&e); err != nil {
+			writeJSON(w, http.StatusBadRequest,
+				map[string]string{"error": "Invalid JSON"})
+			return
+		}
+
+		if err := validateEmployee(e); err != nil {
+			writeJSON(w, http.StatusBadRequest,
+				map[string]string{"error": err.Error()})
+			return
+		}
+
+		dateValues, err := employeeDateValues(e)
 		if err != nil {
-			http.Error(w, `{"error":"Invalid JSON"}`, http.StatusBadRequest)
+			writeJSON(w, http.StatusBadRequest,
+				map[string]string{"error": err.Error()})
 			return
 		}
 
-		if newEmployee.EmpName == "" ||
-			newEmployee.Designation == "" ||
-			newEmployee.Salary <= 0 {
-
-			http.Error(w, `{"error":"Please provide valid employee details"}`, http.StatusBadRequest)
-			return
-		}
-
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		defer cancel()
-
-		err = dbpool.QueryRow(ctx, `
-			INSERT INTO employees (emp_name, designation, salary)
-			VALUES ($1, $2, $3)
-			RETURNING id, emp_name, designation, salary
-		`,
-			newEmployee.EmpName,
-			newEmployee.Designation,
-			newEmployee.Salary,
-		).Scan(
-			&newEmployee.ID,
-			&newEmployee.EmpName,
-			&newEmployee.Designation,
-			&newEmployee.Salary,
+		row := dbpool.QueryRow(ctx, `
+			INSERT INTO employees (
+				employee_id, current_post, education, community,
+				date_of_birth, gds_join_date, mts_join_date,
+				postman_join_date, pa_join_date, lsg_join_date,
+				ip_join_date, pa_type, is_confirmed,
+				has_good_record, in_rms_wing
+			)
+			VALUES (
+				$1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+				$11, $12, $13, $14, $15
+			)
+			RETURNING `+employeeColumns,
+			e.EmployeeID,
+			e.CurrentPost,
+			e.Education,
+			e.Community,
+			dateValues[0],
+			dateValues[1],
+			dateValues[2],
+			dateValues[3],
+			dateValues[4],
+			dateValues[5],
+			dateValues[6],
+			e.PAType,
+			e.IsConfirmed,
+			e.HasGoodRecord,
+			e.InRMSWing,
 		)
 
+		createdEmployee, err := scanEmployee(row)
 		if err != nil {
 			log.Println("Error inserting employee:", err)
-			http.Error(w, `{"error":"Unable to add employee"}`, http.StatusInternalServerError)
+			writeJSON(w, http.StatusInternalServerError,
+				map[string]string{"error": "Unable to add employee. Check employee ID and database constraints."})
 			return
 		}
 
-		w.WriteHeader(http.StatusCreated)
-		json.NewEncoder(w).Encode(newEmployee)
+		writeJSON(w, http.StatusCreated, createdEmployee)
 
 	default:
 
-		http.Error(w, `{"error":"Method not allowed"}`, http.StatusMethodNotAllowed)
+		writeJSON(w, http.StatusMethodNotAllowed,
+			map[string]string{"error": "Method not allowed"})
 	}
 }
 
@@ -173,108 +399,139 @@ func updateEmployeeHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	idString := strings.TrimPrefix(r.URL.Path, "/api/employees/")
-	id, err := strconv.ParseInt(idString, 10, 64)
+	employeeID := strings.TrimPrefix(r.URL.Path, "/api/employees/")
 
-	if err != nil || id <= 0 {
-		http.Error(w, `{"error":"Invalid employee ID"}`, http.StatusBadRequest)
+	if employeeID == "" || strings.Contains(employeeID, "/") {
+		writeJSON(w, http.StatusBadRequest,
+			map[string]string{"error": "Invalid employee ID"})
 		return
 	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
 
 	switch r.Method {
 
 	case http.MethodPut:
 
-		var updatedEmployee Employee
+		var e Employee
 
-		err := json.NewDecoder(r.Body).Decode(&updatedEmployee)
+		if err := json.NewDecoder(r.Body).Decode(&e); err != nil {
+			writeJSON(w, http.StatusBadRequest,
+				map[string]string{"error": "Invalid JSON"})
+			return
+		}
+
+		// URL employee ID is the identifier used for the update
+		e.EmployeeID = employeeID
+
+		if err := validateEmployee(e); err != nil {
+			writeJSON(w, http.StatusBadRequest,
+				map[string]string{"error": err.Error()})
+			return
+		}
+
+		dateValues, err := employeeDateValues(e)
 		if err != nil {
-			http.Error(w, `{"error":"Invalid JSON"}`, http.StatusBadRequest)
+			writeJSON(w, http.StatusBadRequest,
+				map[string]string{"error": err.Error()})
 			return
 		}
 
-		if updatedEmployee.EmpName == "" ||
-			updatedEmployee.Designation == "" ||
-			updatedEmployee.Salary <= 0 {
-
-			http.Error(w, `{"error":"Please provide valid employee details"}`, http.StatusBadRequest)
-			return
-		}
-
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		defer cancel()
-
-		err = dbpool.QueryRow(ctx, `
+		row := dbpool.QueryRow(ctx, `
 			UPDATE employees
-			SET emp_name = $1,
-				designation = $2,
-				salary = $3
-			WHERE id = $4
-			RETURNING id, emp_name, designation, salary
-		`,
-			updatedEmployee.EmpName,
-			updatedEmployee.Designation,
-			updatedEmployee.Salary,
-			id,
-		).Scan(
-			&updatedEmployee.ID,
-			&updatedEmployee.EmpName,
-			&updatedEmployee.Designation,
-			&updatedEmployee.Salary,
+			SET
+				current_post = $1,
+				education = $2,
+				community = $3,
+				date_of_birth = $4,
+				gds_join_date = $5,
+				mts_join_date = $6,
+				postman_join_date = $7,
+				pa_join_date = $8,
+				lsg_join_date = $9,
+				ip_join_date = $10,
+				pa_type = $11,
+				is_confirmed = $12,
+				has_good_record = $13,
+				in_rms_wing = $14,
+				updated_at = NOW()
+			WHERE employee_id = $15
+			RETURNING `+employeeColumns,
+			e.CurrentPost,
+			e.Education,
+			e.Community,
+			dateValues[0],
+			dateValues[1],
+			dateValues[2],
+			dateValues[3],
+			dateValues[4],
+			dateValues[5],
+			dateValues[6],
+			e.PAType,
+			e.IsConfirmed,
+			e.HasGoodRecord,
+			e.InRMSWing,
+			employeeID,
 		)
 
+		updatedEmployee, err := scanEmployee(row)
 		if err != nil {
+			if err == pgx.ErrNoRows {
+				writeJSON(w, http.StatusNotFound,
+					map[string]string{"error": "Employee not found"})
+				return
+			}
+
 			log.Println("Error updating employee:", err)
-			http.Error(w, `{"error":"Employee not found or update failed"}`, http.StatusNotFound)
+			writeJSON(w, http.StatusInternalServerError,
+				map[string]string{"error": "Unable to update employee"})
 			return
 		}
 
-		json.NewEncoder(w).Encode(updatedEmployee)
+		writeJSON(w, http.StatusOK, updatedEmployee)
 
 	case http.MethodDelete:
 
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		defer cancel()
-
 		commandTag, err := dbpool.Exec(ctx, `
 			DELETE FROM employees
-			WHERE id = $1
-		`, id)
+			WHERE employee_id = $1
+		`, employeeID)
 
 		if err != nil {
 			log.Println("Error deleting employee:", err)
-			http.Error(w, `{"error":"Unable to delete employee"}`, http.StatusInternalServerError)
+			writeJSON(w, http.StatusInternalServerError,
+				map[string]string{"error": "Unable to delete employee"})
 			return
 		}
 
 		if commandTag.RowsAffected() == 0 {
-			http.Error(w, `{"error":"Employee not found"}`, http.StatusNotFound)
+			writeJSON(w, http.StatusNotFound,
+				map[string]string{"error": "Employee not found"})
 			return
 		}
 
-		json.NewEncoder(w).Encode(map[string]string{
-			"message": "Employee deleted successfully",
-		})
+		writeJSON(w, http.StatusOK,
+			map[string]string{"message": "Employee deleted successfully"})
 
 	default:
 
-		http.Error(w, `{"error":"Method not allowed"}`, http.StatusMethodNotAllowed)
+		writeJSON(w, http.StatusMethodNotAllowed,
+			map[string]string{"error": "Method not allowed"})
 	}
 }
 
 func main() {
 
-	// Read PostgreSQL connection string
 	dbURL := os.Getenv("EMS_DB_URL")
 
 	if dbURL == "" {
 		log.Fatal("EMS_DB_URL environment variable is not set")
 	}
 
-	// Create database connection
 	ctx, cancel := context.WithTimeout(
 		context.Background(),
-		5*time.Second,
+		10*time.Second,
 	)
 	defer cancel()
 
@@ -286,27 +543,39 @@ func main() {
 	}
 	defer dbpool.Close()
 
-	// Verify database connection
 	if err := dbpool.Ping(ctx); err != nil {
 		log.Fatal("Unable to connect to PostgreSQL:", err)
 	}
 
 	log.Println("Successfully connected to PostgreSQL!")
+	var databaseName, schemaName, searchPath string
 
-	// Register API routes
+	err = dbpool.QueryRow(ctx, `
+		SELECT
+			current_database(),
+			current_schema(),
+			current_setting('search_path')
+	`).Scan(&databaseName, &schemaName, &searchPath)
+
+	if err != nil {
+		log.Fatal("Unable to identify database:", err)
+	}
+
+	log.Println("Connected Database:", databaseName)
+	log.Println("Connected Schema:", schemaName)
+	log.Println("Search Path:", searchPath)
+
 	http.HandleFunc("/api/employees", employeeHandler)
 	http.HandleFunc("/api/employees/", updateEmployeeHandler)
 
 	port := os.Getenv("PORT")
-
 	if port == "" {
 		port = "8080"
 	}
 
 	log.Println("Go API running on port:", port)
 
-	err = http.ListenAndServe(":"+port, nil)
-	if err != nil {
+	if err := http.ListenAndServe(":"+port, nil); err != nil {
 		log.Fatal(err)
 	}
 }
